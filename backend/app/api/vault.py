@@ -1,0 +1,239 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+"""Vault endpoints: set a passphrase, unlock this session, lock it again.
+
+The REST API is the only implementation — the MCP tools and the chat handlers
+are thin wrappers over these, so the three surfaces cannot drift on what
+"unlocked" means.
+"""
+from flask import Blueprint, abort, jsonify, request
+from limits import parse_many
+
+from ..auth import current_group, current_user, login_required, no_api_key, owner_required
+import logging
+
+from ..extensions import db, limiter
+from ..services import vault
+from ._validation import json_body
+
+bp = Blueprint("vault", __name__)
+
+_LOGGER = logging.getLogger("homehoard.vault")
+
+# bcrypt already bounds the work, but an unbounded body is still pointless work.
+_MAX_PHRASE = 1024
+
+# Passphrase guesses are a guessable-secret oracle, so every surface that takes
+# one (POST /vault/unlock, the current phrase on POST /vault/passphrase and the
+# assistant's passphrase turn) draws from this ONE shared bucket — a second door
+# with its own (or no) limit defeats it.
+_UNLOCK_RATE = "10/minute;60/hour"
+_UNLOCK_LIMIT = limiter.shared_limit(_UNLOCK_RATE, scope="vault-unlock")
+# ...and from a second budget keyed on the AUTHENTICATED user. The credential
+# bucket alone is per-session, and every login mints a fresh JWT — i.e. a fresh
+# bucket — so it bounds one session, not one guesser.
+_USER_UNLOCK_ITEMS = parse_many(_UNLOCK_RATE)
+_USER_UNLOCK_SCOPE = "vault-unlock-user"
+# ...and from a third, the HOUSEHOLD's, as every new member is a fresh user, and an owner
+# key can mint invitations. It holds twice one user's, and only an attempt the user's own
+# allowed reaches it: one person can't use it up and lock the others out.
+_HOUSEHOLD_UNLOCK_ITEMS = parse_many("20/minute;120/hour")
+_HOUSEHOLD_UNLOCK_SCOPE = "vault-unlock-household"
+
+
+def _hit(items, key: str, scope: str) -> bool:
+    """Consume one hit per item, with the storage key shaped exactly as the
+    Flask-Limiter decorator shapes it (prefix, key, scope). False = exhausted."""
+    args = [key, scope]
+    if limiter._key_prefix:
+        args = [limiter._key_prefix, *args]
+    for item in items:
+        if not limiter.limiter.hit(item, *args):
+            return False
+    return True
+
+
+def user_unlock_attempt_allowed() -> bool:
+    """Consume one attempt from the per-user unlock bucket and, only if that allows it,
+    from the household's. Not the credential bucket. Call after authentication. Always
+    True when the limiter is disabled."""
+    if not limiter.enabled:
+        return True
+    return (_hit(_USER_UNLOCK_ITEMS, f"user:{current_user().id}", _USER_UNLOCK_SCOPE)
+            and _hit(_HOUSEHOLD_UNLOCK_ITEMS, f"group:{current_group().id}",
+                     _HOUSEHOLD_UNLOCK_SCOPE))
+
+
+def unlock_attempt_allowed() -> bool:
+    """Consume one attempt from EVERY unlock bucket — the shared credential
+    bucket (same storage, key and scope the @_UNLOCK_LIMIT decorator uses), the
+    per-user one and the household's. For surfaces with no decorator (the chat phrase turn);
+    POST /vault/unlock gets the credential hit from its decorator and calls
+    user_unlock_attempt_allowed() only, so each bucket is hit once per attempt.
+    False = exhausted: do not try the passphrase."""
+    if not limiter.enabled:
+        return True
+    for lim in _UNLOCK_LIMIT:
+        if not _hit([lim.limit], lim.key_func(),
+                    lim.scope_for(request.endpoint or "", request.method)):
+            return False
+    return user_unlock_attempt_allowed()
+
+
+def _phrase(data, key="phrase") -> str:
+    """A passphrase field of a request body. Anything but a string counts as none."""
+    value = data.get(key)
+    return value if isinstance(value, str) else ""
+
+
+@bp.get("/vault/status")
+@login_required
+def status():
+    """Whether a vault exists and whether THIS session is open.
+
+    Reports a COUNT, never the contents: the UI needs to show that a vault
+    exists (otherwise a user cannot discover the feature) without that being a
+    way to read what is in it."""
+    return jsonify(vault.status(current_group()))
+
+
+@bp.post("/vault/passphrase")
+@owner_required
+@limiter.limit("10/hour")  # after the check: see the reset's
+def set_passphrase():
+    """Set or change the household passphrase. Owner-only: it gates every
+    member's view, so it is household config, not a personal preference.
+
+    Changing an existing phrase requires the current one — otherwise anyone
+    with an open session could silently re-key the vault and lock the owner out.
+    """
+    data = json_body()
+    phrase = _phrase(data).strip()
+    if not phrase:
+        return jsonify({"error": "phrase required"}), 422
+    if len(phrase) > _MAX_PHRASE:
+        return jsonify({"error": "phrase is too long"}), 422
+    if "\x00" in phrase:  # bcrypt raises on one
+        return jsonify({"error": "phrase has a character it can't hold"}), 422
+
+    group = current_group()
+    if vault.configured(group):
+        if not unlock_attempt_allowed():
+            abort(429)
+        current = _phrase(data, "currentPhrase").strip()
+        if not vault.check_passphrase(group, current):
+            # 403, not 401: a wrong vault phrase is a refused action, not a
+            # dead session. The SPA treats every 401 as "signed out".
+            return jsonify({"error": "current passphrase is incorrect"}), 403
+
+    vault.set_passphrase(group, phrase)
+    db.session.commit()
+    return jsonify(vault.status(group))
+
+
+@bp.post("/vault/unlock")
+# Rate-limited because this is a guessable secret: without it the endpoint is an
+# offline-speed oracle over HTTP.
+@_UNLOCK_LIMIT
+@login_required
+def unlock():
+    # Credential bucket: the decorator above. User bucket: here, after auth.
+    if not user_unlock_attempt_allowed():
+        abort(429)
+    phrase = _phrase(json_body()).strip()[:_MAX_PHRASE]
+    group = current_group()
+    if not vault.configured(group):
+        return jsonify({"error": "no vault passphrase is set"}), 409
+    if not vault.unlock(group, current_user(), phrase):
+        # Deliberately the same message whatever went wrong, and the attempted
+        # value is never echoed or logged.
+        return jsonify({"error": "incorrect passphrase"}), 403
+    db.session.commit()
+    return jsonify(vault.status(group))
+
+
+@bp.post("/vault/lock")
+@login_required
+def lock():
+    group = current_group()
+    vault.lock(group)
+    db.session.commit()
+    return jsonify(vault.status(group))
+
+
+_RESET_WARNING = (
+    "This permanently deletes the hidden items, with their files, QR codes and AI suggestions, "
+    "removes the passphrase and closes every open unlock. Visible items stored inside them stay. "
+    "In chat history it overwrites any turn where the assistant looked one up or was asked to "
+    "unlock, and the later turns of that chat, except those run locked after the item was hidden. "
+    "In older chats, which don't record when, that is every later turn. Their names are not shown "
+    "here, and nothing here can bring them back: take a Home Assistant or scripts/backup.py backup "
+    "first if you might want them."
+)
+
+
+def _reset_preview(group) -> dict:
+    return {"willDestroy": vault.hidden_count(group.id), "confirmed": False,
+            "warning": _RESET_WARNING}
+
+
+def _previewing() -> bool:
+    """Is this reset request a preview? It counts what GET /vault/status already says, and
+    the Items page asks for one each time its dialog opens."""
+    data = request.get_json(silent=True) if request.is_json else None
+    return not (isinstance(data, dict) and data.get("confirm") is True)
+
+
+@bp.post("/vault/reset")
+@owner_required
+@no_api_key  # a key can't read the vault, so it mustn't be able to erase it
+# Destructive and owner-gated, but still rate-limited. After the checks: a member refused
+# here must not use up the owner's way out. Only a confirm counts: limiting previews too
+# refused the owner's confirm once the dialog had been opened and closed five times.
+@limiter.limit("5/hour", exempt_when=_previewing)
+def reset():
+    """Forgot the passphrase: reset the vault, at the price of its contents.
+
+    Two-step, like every destructive operation here — a call without
+    ``{"confirm": true}`` previews and changes nothing. The confirm repeats the
+    preview's ``willDestroy``, and a vault that no longer holds that many is a 409:
+    any member can hide something while the owner is reading the warning.
+
+    The preview reports a COUNT and never the names. The house rule is that a
+    destructive preview must name exactly what is lost, and this is the one
+    place that rule inverts: naming them would hand the vault's contents to
+    someone who has just demonstrated they cannot open it.
+
+    Wiping is deliberate, not a shortcut. If a reset merely re-keyed the vault,
+    any owner could re-key their way into reading it, and the passphrase would
+    protect nothing from the people most likely to be looking. So the reset
+    returns the vault, never its contents.
+    """
+    group = current_group()
+
+    # Strict: "false" is truthy, and this deletes for good. And only as real JSON, which a
+    # web page can't send with no preflight: with auth off it needs no credential either.
+    if not request.is_json or json_body().get("confirm") is not True:
+        return jsonify(_reset_preview(group))
+    expected = json_body().get("willDestroy")
+    if type(expected) is not int:           # True is an int too
+        return jsonify({"error": "willDestroy is required: repeat the count the preview "
+                                 "showed"}), 422
+
+    if not vault.configured(group):
+        # No passphrase to forget: setting one opens whatever a member has hidden, so a
+        # reset would only destroy what the owner could simply look at.
+        if vault.hidden_count(group.id):
+            return jsonify({"error": "no vault passphrase is set, so nothing needs deleting: "
+                                     "set one, then unlock to see the hidden items"}), 409
+        return jsonify({"destroyed": 0, "filesLeft": 0, "confirmed": True,
+                        **vault.status(group)})     # no vault: nothing to overwrite for one
+
+    done = vault.destroy_hidden(group, expected)
+    if done is None:
+        return jsonify({"error": "the hidden items changed since the preview, so nothing "
+                                 "was deleted", **_reset_preview(group)}), 409
+    count, files_left = done
+    _LOGGER.info("vault reset for group %s by user %s: %s item(s) destroyed",
+                 group.id, current_user().id, count)
+    return jsonify({"destroyed": count, "filesLeft": files_left, "confirmed": True,
+                    **vault.status(group)})

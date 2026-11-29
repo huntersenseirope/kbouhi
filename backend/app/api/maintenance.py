@@ -1,0 +1,197 @@
+import calendar
+from datetime import datetime
+
+from flask import Blueprint, request, jsonify, abort
+
+from ..extensions import db
+from ..models import Item, MaintenanceEntry
+from ..auth import login_required, current_group
+from ._scoping import get_owned_or_404
+from ._validation import json_body
+from ..schemas.serializers import maintenance_out
+from ..timeutil import as_utc, utcnow
+from ..services import money
+from ..services import vault
+
+bp = Blueprint("maintenance", __name__)
+
+
+def _parse_dt(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _parse_recur(value):
+    """recurMonths from the wire: positive int, else None (one-shot)."""
+    try:
+        months = int(value)
+    except (TypeError, ValueError):
+        return None
+    return months if months > 0 else None
+
+
+def _add_months(dt: datetime, months: int) -> datetime:
+    """Calendar-aware month add: Jan 31 + 1 month clamps to Feb 28/29."""
+    month0 = dt.month - 1 + months
+    year = dt.year + month0 // 12
+    month = month0 % 12 + 1
+    day = min(dt.day, calendar.monthrange(year, month)[1])
+    return dt.replace(year=year, month=month, day=day)
+
+
+def _spawn_next(entry: MaintenanceEntry) -> None:
+    """Roll a completed recurring entry forward: next occurrence scheduled at
+    completed_date + recur_months; the completed entry stays as history."""
+    db.session.add(MaintenanceEntry(
+        name=entry.name,
+        description=entry.description,
+        recur_months=entry.recur_months,
+        scheduled_date=_add_months(entry.completed_date, entry.recur_months),
+        item_id=entry.item_id,
+    ))
+
+
+def _get_item(item_id) -> Item:
+    item = get_owned_or_404(Item, item_id)
+    if not vault.readable(item):
+        abort(404)  # hidden: indistinguishable from absent
+    return item
+
+
+@bp.get("/maintenance")
+@login_required
+def all_maintenance():
+    """Aggregate maintenance across the whole group (for the Maintenance page)."""
+    entries = (
+        vault.visible(db.session.query(MaintenanceEntry)
+                      .join(Item, Item.id == MaintenanceEntry.item_id))
+        .filter(Item.group_id == current_group().id)
+        .all()
+    )
+    status = request.args.get("status")  # scheduled | completed | both
+    now = utcnow()
+    out = []
+    for e in entries:
+        is_completed = e.completed_date is not None
+        if status == "scheduled" and is_completed:
+            continue
+        if status == "completed" and not is_completed:
+            continue
+        data = maintenance_out(e)
+        data["itemName"] = e.item.name if e.item else None
+        data["status"] = "completed" if is_completed else "scheduled"
+        data["overdue"] = bool(
+            not is_completed and e.scheduled_date and as_utc(e.scheduled_date) < now
+        )
+        out.append(data)
+    out.sort(
+        key=lambda d: d.get("completedDate") or d.get("scheduledDate") or "",
+        reverse=True,
+    )
+    return jsonify(
+        {
+            "entries": out,
+            "costTotal": money.out(sum(
+                (e.cost or money.ZERO) for e in entries if e.completed_date),
+            ),
+        }
+    )
+
+
+@bp.get("/items/<item_id>/maintenance")
+@login_required
+def list_entries(item_id):
+    item = _get_item(item_id)
+    entries = sorted(
+        item.maintenance_entries,
+        key=lambda e: e.completed_date or e.scheduled_date or e.created_at,
+        reverse=True,
+    )
+    completed = [e for e in entries if e.completed_date]
+    cost = sum((e.cost or money.ZERO) for e in completed) or money.ZERO
+    avg = (cost / len(completed)) if completed else money.ZERO
+    return jsonify(
+        {
+            "entries": [maintenance_out(e) for e in entries],
+            "costTotal": money.out(cost),
+            "costAverage": money.out(avg),
+        }
+    )
+
+
+@bp.post("/items/<item_id>/maintenance")
+@login_required
+def create_entry(item_id):
+    item = _get_item(item_id)
+    data = json_body()
+    entry = MaintenanceEntry(
+        name=data.get("name", ""),
+        description=data.get("description", ""),
+        cost=money.to_money(data.get("cost")),
+        scheduled_date=_parse_dt(data.get("scheduledDate")),
+        completed_date=_parse_dt(data.get("completedDate")),
+        recur_months=_parse_recur(data.get("recurMonths")),
+        item_id=item.id,
+    )
+    db.session.add(entry)
+    # Logged as already done in one step ("did it today, repeat every 6
+    # months") — roll forward immediately.
+    if entry.recur_months and entry.completed_date:
+        _spawn_next(entry)
+    db.session.commit()
+    return jsonify(maintenance_out(entry)), 201
+
+
+@bp.put("/items/<item_id>/maintenance/<entry_id>")
+@login_required
+def update_entry(item_id, entry_id):
+    _get_item(item_id)
+    entry = db.session.get(MaintenanceEntry, entry_id)
+    if (not entry or entry.item_id != item_id
+            or entry.item.group_id != current_group().id):  # no group_id column; scope via item
+        abort(404)
+    data = json_body()
+    # A one-tap "Done" can be days old, or already tapped on another phone. It asks
+    # to be refused once there is nothing left to do, because writing again would
+    # rewrite when the job was done. The app's edit form doesn't ask: correcting a
+    # date is a real edit there.
+    if data.get("onlyIfOpen") and (entry.completed_date is not None
+                                   or entry.item.archived or entry.item.sold_date):
+        abort(409, description="This maintenance is not open any more: it was already "
+                               "completed, or its item was sold or archived.")
+    if "name" in data:
+        entry.name = data["name"]
+    if "description" in data:
+        entry.description = data["description"]
+    if "cost" in data:
+        entry.cost = money.to_money(data["cost"])
+    if "scheduledDate" in data:
+        entry.scheduled_date = _parse_dt(data["scheduledDate"])
+    if "recurMonths" in data:
+        entry.recur_months = _parse_recur(data["recurMonths"])
+    was_completed = entry.completed_date is not None
+    if "completedDate" in data:
+        entry.completed_date = _parse_dt(data["completedDate"])
+    # Spawn only on the not-completed -> completed transition, so re-saving an
+    # already-completed entry can never duplicate the next occurrence.
+    if entry.recur_months and entry.completed_date and not was_completed:
+        _spawn_next(entry)
+    db.session.commit()
+    return jsonify(maintenance_out(entry))
+
+
+@bp.delete("/items/<item_id>/maintenance/<entry_id>")
+@login_required
+def delete_entry(item_id, entry_id):
+    _get_item(item_id)
+    entry = db.session.get(MaintenanceEntry, entry_id)
+    if (not entry or entry.item_id != item_id
+            or entry.item.group_id != current_group().id):  # no group_id column; scope via item
+        abort(404)
+    db.session.delete(entry)
+    db.session.commit()
+    return "", 204

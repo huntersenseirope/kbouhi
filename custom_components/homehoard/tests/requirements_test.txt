@@ -1,0 +1,12 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+# Test-only deps for the HomeHoard integration: the `latest` leg of the
+# integration-tests CI matrix (Python 3.14; harness 0.13.371 pins
+# homeassistant==2026.10.0 and requires >=3.14). Pinned exactly so a new HA
+# arrives as a Dependabot PR rather than silently on the next CI run. The
+# `minimum` leg (oldest supported HA) uses requirements_test_min.txt.
+#
+# NEVER install this into the system Python you run the backend suite with: it
+# pins its own dependency set (historically pydantic 1.x), which can break the
+# `mcp` package and stop backend test modules collecting. Use a venv, or let CI
+# run it.
+pytest-homeassistant-custom-component==0.13.375

@@ -1,0 +1,258 @@
+import logging
+from datetime import datetime, timezone
+
+from flask import Blueprint, current_app, jsonify, request
+
+from ..timeutil import as_utc, utcnow
+from ..auth import (
+    create_token,
+    current_user,
+    hash_password,
+    login_required,
+    no_api_key,
+    verify_password,
+)
+from flask_limiter.util import get_remote_address
+
+from ..extensions import db, limiter
+from ..logsafe import mask_email, scrub
+from ..models import Group, GroupInvitation, User
+from ..schemas.serializers import user_out
+from ._validation import clean_email, clean_name, json_body
+
+bp = Blueprint("users", __name__)
+
+
+@bp.get("/me")
+@login_required
+def me():
+    """Current user + role, so the UI can gate owner-only surfaces. Behind HA
+    ingress this reflects the signed-in HA user; the server enforces roles."""
+    u = current_user()
+    return jsonify({"id": u.id, "name": u.name, "isOwner": bool(u.is_owner),
+                    "ha": bool(u.ha_user_id)})
+_LOGGER = logging.getLogger("homehoard.auth")
+
+# Precomputed hash so a login for a non-existent user still spends the same
+# bcrypt time as a real one — removes the user-enumeration timing oracle.
+_DUMMY_HASH = hash_password("this-is-not-a-real-password")
+
+
+def _valid_invitation(token: str):
+    """Return the invitation if it exists, is unexpired, and has uses left."""
+    inv = db.session.query(GroupInvitation).filter_by(token=token).first()
+    if not inv:
+        return None
+    if inv.uses <= 0:
+        return None
+    if inv.expires_at:
+        try:
+            exp = datetime.fromisoformat(str(inv.expires_at).replace("Z", "+00:00"))
+        except ValueError:
+            return None  # unparseable expiry → fail closed, not open
+        # A naive `exp` is UTC (how expiries are written); as_utc makes both
+        # sides aware so the comparison is offset-correct either way.
+        if utcnow() > as_utc(exp):
+            return None
+    return inv
+
+
+def _password_ok(password: str):
+    """(valid, error_response) for a candidate password."""
+    if len(password or "") < current_app.config["MIN_PASSWORD_LENGTH"]:
+        n = current_app.config["MIN_PASSWORD_LENGTH"]
+        return False, (jsonify({"error": f"password must be at least {n} characters"}), 422)
+    if len(password) > 4096:  # bound bcrypt input work
+        return False, (jsonify({"error": "password too long"}), 422)
+    return True, None
+
+
+@bp.post("/users/register")
+@limiter.limit("5 per minute")
+def register():
+    if not current_app.config["ALLOW_REGISTRATION"]:
+        return jsonify({"error": "registration disabled"}), 403
+
+    data = json_body()
+    email = clean_email(data.get("email"))
+    name = clean_name(data.get("name"))
+    password = data.get("password") or ""
+    ok, err = _password_ok(password)
+    if not ok:
+        return err
+    if db.session.query(User).filter_by(email=email).first():
+        return jsonify({"error": "email already registered"}), 409
+
+    token = data.get("token")
+    if token:
+        invitation = _valid_invitation(token)
+        if invitation is None:
+            return jsonify({"error": "invalid or expired invitation token"}), 422
+        # Consume a use atomically: only one concurrent registration can win the
+        # last use (UPDATE ... WHERE uses > 0 → 0 rows means we lost the race).
+        consumed = (
+            db.session.query(GroupInvitation)
+            .filter(GroupInvitation.id == invitation.id, GroupInvitation.uses > 0)
+            .update({GroupInvitation.uses: GroupInvitation.uses - 1})
+        )
+        if not consumed:
+            db.session.rollback()
+            return jsonify({"error": "invalid or expired invitation token"}), 422
+        group = invitation.group
+        is_owner = False
+    else:
+        group = Group(name=data.get("groupName") or f"{name}'s Group")
+        db.session.add(group)
+        db.session.flush()
+        is_owner = True
+
+    user = User(
+        name=name,
+        email=email,
+        password_hash=hash_password(password),
+        is_owner=is_owner,
+        group_id=group.id,
+        activated_on=datetime.now(timezone.utc).isoformat(),
+    )
+    db.session.add(user)
+    db.session.commit()
+    return jsonify(user_out(user)), 201
+
+
+@bp.post("/users/login")
+# Two buckets: per account (the limiter's default key is IP+email here, so one
+# household member can't lock the others out behind ingress) AND per address,
+# so rotating emails from one source — password spraying — is still capped.
+@limiter.limit("10 per minute")
+@limiter.limit("40 per minute", key_func=get_remote_address)
+def login():
+    data = json_body()
+    # homebox accepts form or json; support both
+    email = (data.get("username") or data.get("email") or
+             request.form.get("username") or "").strip().lower()
+    password = data.get("password") or request.form.get("password") or ""
+    user = db.session.query(User).filter_by(email=email).first()
+    # Always run a bcrypt verify (against a dummy hash when the user is missing)
+    # so response time doesn't reveal whether the account exists.
+    valid = verify_password(password, user.password_hash if user else _DUMMY_HASH)
+    if not user or not valid:
+        _LOGGER.warning("login failed for %s from %s", mask_email(email),
+                        scrub(request.remote_addr))
+        return jsonify({"error": "invalid credentials"}), 401
+    _LOGGER.info("login ok for %s from %s", mask_email(email),
+                 scrub(request.remote_addr))
+    token = create_token(user)
+    return jsonify(
+        {
+            "token": f"Bearer {token}",
+            "expiresAt": None,
+        }
+    )
+
+
+@bp.get("/users/refresh")
+@login_required
+@no_api_key  # or a read-only key trades itself for a session that can do anything
+def refresh():
+    token = create_token(current_user())
+    return jsonify({"token": f"Bearer {token}", "expiresAt": None})
+
+
+@bp.post("/users/logout")
+@login_required
+def logout():
+    # Stateless JWT: client discards the token. The vault is NOT stateless
+    # though — close every unlock this user holds, so walking away from a shared
+    # machine doesn't leave hidden items on display for the next person.
+    from ..backup_guard import BackupInProgress
+    from ..services import vault
+    try:
+        vault.lock_all_for_user(current_user().id)
+    except BackupInProgress:
+        # Logout is exempt from the backup write-pause so a user can always
+        # sign out, but it can't close an unlock then. A browser discarding its token
+        # ends that session anyway; an HA or open-mode identity reads on through it
+        # until it expires, so say so.
+        return jsonify({"message": "logged out", "vaultStillOpen": True})
+    return jsonify({"message": "logged out"})
+
+
+@bp.get("/users/self")
+@login_required
+def get_self():
+    return jsonify({"item": user_out(current_user())})
+
+
+@bp.put("/users/self")
+@login_required
+@no_api_key  # with no password asked, a key could change the email the owner signs in with
+def update_self():
+    data = json_body()
+    user = current_user()
+    if "name" in data:
+        user.name = clean_name(data["name"])
+    raw_email = data.get("email")
+    # Echoing back the current email is a no-op, even for the synthetic
+    # (``ha:<id>`` / local) users whose address clean_email would refuse.
+    if "email" in data and not (isinstance(raw_email, str)
+                                and raw_email.strip().lower() == user.email):
+        new_email = clean_email(raw_email)
+        if new_email != user.email:
+            taken = (
+                db.session.query(User)
+                .filter(User.email == new_email, User.id != user.id)
+                .first()
+            )
+            if taken:
+                return jsonify({"error": "email already in use"}), 409
+            user.email = new_email
+    db.session.commit()
+    return jsonify({"item": user_out(user)})
+
+
+@bp.delete("/users/self")
+@login_required
+def delete_self():
+    me = current_user()
+    # Never leave the group ownerless: the sole owner deleting themselves
+    # strands the remaining members with a 403 on every owner-gated surface
+    # and there is no runtime recovery (the owner-backfill only runs for a
+    # pre-Alembic DB at boot). Refuse if this is the last owner.
+    if me.is_owner:
+        other_owners = db.session.query(User).filter(
+            User.group_id == me.group_id,
+            User.is_owner.is_(True),
+            User.id != me.id,
+        ).count()
+        if other_owners == 0:
+            return jsonify({"error": "you are the last owner of this household — "
+                            "make someone else an owner before leaving"}), 409
+    # An unlock row keeps the user it names, and nothing else clears one.
+    from ..services import vault
+    vault.lock_all_for_user(me.id)
+    db.session.delete(me)
+    db.session.commit()
+    return "", 204
+
+
+@bp.put("/users/change-password")
+@login_required
+@no_api_key  # it answers with a session, which could do what keys are refused
+# A guess at the password like /users/login, and any session can mint another, so the
+# budget is the person's.
+@limiter.limit("10 per minute;60 per hour", key_func=lambda: f"user:{current_user().id}")
+def change_password():
+    data = json_body()
+    user = current_user()
+    if not verify_password(data.get("current", ""), user.password_hash):
+        return jsonify({"error": "current password incorrect"}), 400
+    ok, err = _password_ok(data.get("new", ""))
+    if not ok:
+        return err
+    user.password_hash = hash_password(data.get("new", ""))
+    # Every JWT issued before this instant is now refused (see auth.py), which
+    # includes the one on this request — hand back a fresh one so the caller
+    # keeps its session while every other session is signed out.
+    user.password_changed_at = utcnow()
+    db.session.commit()
+    return jsonify({"token": f"Bearer {create_token(user)}"}), 200

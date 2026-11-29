@@ -1,0 +1,36 @@
+{
+  "name": "homehoard-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "eslint src/",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@zxing/browser": "^0.2.0",
+    "pinia": "^4.1.0",
+    "vue": "^3.5.44",
+    "vue-router": "^5.4.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@vitejs/plugin-vue": "^6.0.10",
+    "@vue/test-utils": "2.5.1",
+    "eslint": "^10.13.0",
+    "eslint-plugin-vue": "^10.11.1",
+    "globals": "^17.13.0",
+    "happy-dom": "21.0.4",
+    "vite": "^8.4.4",
+    "vitest": "^4.1.12",
+    "vue-eslint-parser": "^10.4.1"
+  },
+  "overrides": {
+    "nanoid": "^3.3.18",
+    "minimatch": "^11.0.8",
+    "glob": "^14.0.6"
+  }
+}

@@ -1,0 +1,162 @@
+"""Check items in and out — 'yes it's here' vs 'no, it's out'."""
+from datetime import datetime, timedelta
+
+from flask import Blueprint, request, jsonify, abort
+
+from ..extensions import db
+from ..models import Item, CheckoutEntry
+from ..auth import login_required, current_group
+from ._scoping import get_owned_or_404
+from ._validation import list_limit
+from ..schemas.serializers import item_out, item_summary, checkout_out, iso
+from ..services.alerts import CHECKOUT_DUE_SOON_DAYS
+from ..timeutil import as_utc, to_local, utcnow
+from ..services import vault
+
+bp = Blueprint("checkout", __name__)
+
+
+def _parse_dt(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _get_item(item_id) -> Item:
+    item = get_owned_or_404(Item, item_id)
+    if not vault.readable(item):
+        abort(404)  # hidden: indistinguishable from absent
+    return item
+
+
+@bp.post("/items/<item_id>/checkout")
+@login_required
+def check_out(item_id):
+    item = _get_item(item_id)
+    if item.checked_out:
+        return jsonify({"error": "already checked out",
+                        "checkedOutTo": item.checked_out_to}), 409
+    data = request.get_json(silent=True) or {}
+    item.checked_out = True
+    item.checked_out_to = (data.get("person") or "").strip()
+    item.checked_out_at = utcnow()
+    item.checkout_due = _parse_dt(data.get("due"))
+    db.session.add(
+        CheckoutEntry(
+            action="out", person=item.checked_out_to,
+            notes=data.get("notes", ""), due=item.checkout_due, item_id=item.id,
+        )
+    )
+    db.session.commit()
+    return jsonify(item_out(item))
+
+
+@bp.patch("/items/<item_id>/checkout")
+@login_required
+def update_checkout(item_id):
+    """Add or edit the details of an *active* checkout (who / due / notes).
+
+    Powers the "check out now, add details next" flow: the item is already
+    checked out, this fills in the optional bits afterwards.
+    """
+    item = _get_item(item_id)
+    if not item.checked_out:
+        return jsonify({"error": "not checked out"}), 409
+    data = request.get_json(silent=True) or {}
+
+    if "person" in data:
+        item.checked_out_to = (data.get("person") or "").strip()
+    if "due" in data:
+        item.checkout_due = _parse_dt(data.get("due"))
+
+    # Mirror the edits onto the open "out" entry so the history stays accurate.
+    out_entry = next(
+        (e for e in sorted(item.checkout_entries, key=lambda e: e.created_at, reverse=True)
+         if e.action == "out"),
+        None,
+    )
+    if out_entry is not None:
+        if "person" in data:
+            out_entry.person = item.checked_out_to
+        if "due" in data:
+            out_entry.due = item.checkout_due
+        if "notes" in data:
+            out_entry.notes = data.get("notes") or ""
+
+    db.session.commit()
+    return jsonify(item_out(item))
+
+
+@bp.post("/items/<item_id>/checkin")
+@login_required
+def check_in(item_id):
+    item = _get_item(item_id)
+    if not item.checked_out:
+        return jsonify({"error": "not checked out"}), 409
+    data = request.get_json(silent=True) or {}
+    db.session.add(
+        CheckoutEntry(
+            action="in", person=item.checked_out_to,
+            notes=data.get("notes", ""), item_id=item.id,
+        )
+    )
+    item.checked_out = False
+    item.checked_out_to = ""
+    item.checked_out_at = None
+    item.checkout_due = None
+    db.session.commit()
+    return jsonify(item_out(item))
+
+
+@bp.get("/items/<item_id>/checkout")
+@login_required
+def history(item_id):
+    item = _get_item(item_id)
+    entries = sorted(item.checkout_entries, key=lambda e: e.created_at, reverse=True)
+    return jsonify(
+        {
+            "checkedOut": item.checked_out,
+            "checkedOutTo": item.checked_out_to,
+            "history": [checkout_out(e) for e in entries],
+        }
+    )
+
+
+@bp.get("/checkouts")
+@login_required
+def all_checked_out():
+    """Every item currently checked out — 'who has what'.
+
+    ``?limit=`` caps ``items`` (1..1000; omitted = all, non-integer ignored);
+    ``total`` is the length of ``items`` as before."""
+    items = (
+        vault.visible(db.session.query(Item))
+        .filter_by(group_id=current_group().id, checked_out=True)
+        .order_by(Item.checked_out_at.asc())
+        .limit(list_limit())
+        .all()
+    )
+    now = utcnow()
+    # `overdue` below compares instants (UTC); `dueSoon` compares the
+    # household-local calendar date, like the alert digest does. The near-
+    # midnight divergence between the two is pre-existing — do not align them.
+    today = to_local(now).date()
+    due_soon_end = today + timedelta(days=CHECKOUT_DUE_SOON_DAYS)
+    out = []
+    for i in items:
+        data = item_summary(i)
+        data["checkedOutTo"] = i.checked_out_to
+        data["checkedOutAt"] = iso(i.checked_out_at)
+        data["checkoutDue"] = iso(i.checkout_due)
+        overdue = bool(i.checkout_due and as_utc(i.checkout_due) < now)
+        data["overdue"] = overdue
+        # `not overdue` keeps a row's two flags disjoint: an overdue item is
+        # never also "due soon".
+        data["dueSoon"] = bool(
+            i.checkout_due and not overdue
+            and today <= i.checkout_due.date() <= due_soon_end)
+        out.append(data)
+    return jsonify({"items": out, "total": len(out)})

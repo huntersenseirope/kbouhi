@@ -1,0 +1,631 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Miscellaneous endpoints: status, currency, qrcode, actions, reporting, import/export."""
+import io
+import os
+import socket
+import tempfile
+import time
+
+from flask import Blueprint, Response, current_app, g, jsonify, request, send_file
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from ..auth import DEFAULT_EMAIL, current_group, login_required, no_api_key, owner_required
+from ..extensions import db, limiter
+from ..models import Group, Item, User
+from ..services import vault
+from ..services.csv_io import CsvImportError, export_items, import_items
+from ._validation import json_body
+
+bp = Blueprint("misc", __name__)
+
+CURRENCIES = [
+    {"code": "usd", "name": "United States Dollar", "symbol": "$", "local": "en-US"},
+    {"code": "eur", "name": "Euro", "symbol": "€", "local": "de-DE"},
+    {"code": "gbp", "name": "British Pound", "symbol": "£", "local": "en-GB"},
+    {"code": "jpy", "name": "Japanese Yen", "symbol": "¥", "local": "ja-JP"},
+    {"code": "cad", "name": "Canadian Dollar", "symbol": "$", "local": "en-CA"},
+    {"code": "aud", "name": "Australian Dollar", "symbol": "$", "local": "en-AU"},
+    {"code": "chf", "name": "Swiss Franc", "symbol": "Fr", "local": "de-CH"},
+    {"code": "inr", "name": "Indian Rupee", "symbol": "₹", "local": "en-IN"},
+    {"code": "sek", "name": "Swedish Krona", "symbol": "kr", "local": "sv-SE"},
+]
+
+
+@bp.get("/changes")
+@login_required
+def change_cursor():
+    """A cheap change CURSOR, not the data — the SPA polls this every ~12s.
+
+    Background writers (MCP tools, HA service calls, the chat assistant) mutate
+    the database without the browser knowing; polling the actual lists to find
+    that out would be N requests per view. Instead: one aggregate over the hot
+    tables' updated_at. Same cursor -> nothing changed; new cursor -> the client
+    bumps dataVersion and every open useLoader view quiet-refreshes.
+
+    Deliberately reveals nothing but "something changed" — no names, no counts —
+    so it is safe alongside the vault (a hidden item's edit moves the cursor,
+    but a timestamp is not contents).
+    """
+    from ..models import Bin, Item, ItemHolding, Label, Location, MaintenanceEntry
+    gid = current_group().id
+    parts = []
+    for model in (Item, Bin, Location, Label, ItemHolding):
+        parts.append(db.session.query(db.func.max(model.updated_at))
+                     .filter(model.group_id == gid).scalar())
+    # maintenance has no group_id — join through the item
+    parts.append(db.session.query(db.func.max(MaintenanceEntry.updated_at))
+                 .join(Item, Item.id == MaintenanceEntry.item_id)
+                 .filter(Item.group_id == gid).scalar())
+    latest = max((p for p in parts if p is not None), default=None)
+    return jsonify({"cursor": latest.isoformat() if latest else ""})
+
+
+@bp.get("/status")
+def status():
+    """Liveness: the process is up and serving. Cheap, no dependency access."""
+    uri = current_app.config["SQLALCHEMY_DATABASE_URI"]
+    return jsonify(
+        {
+            "health": True,
+            "versions": ["v1"],
+            "title": "HomeHoard",
+            "message": "HomeHoard — homebox port running on Flask",
+            # Storage backend in use — drives the "Migrate to PostgreSQL" action.
+            "dbBackend": "sqlite" if uri.startswith("sqlite") else "postgresql",
+        }
+    )
+
+
+@bp.get("/db/target")
+@owner_required
+def db_target():
+    """Instance-admin only: the DB coordinates this instance runs on, so the operator
+    can point the sibling add-ons (Edibl, myMeal) at the SAME PostgreSQL when they are
+    deployed together. Username and password are STRIPPED — this never returns the
+    full URL or any credential, only host/port/database (or just the backend for
+    the built-in SQLite, which cannot be shared across apps)."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from sqlalchemy.engine import make_url
+
+    uri = current_app.config["SQLALCHEMY_DATABASE_URI"]
+    try:
+        u = make_url(uri)
+    except Exception:  # noqa: BLE001 - never 500 on a malformed URI
+        return jsonify({"backend": "unknown"})
+    if (u.drivername or "").startswith("sqlite"):
+        return jsonify({"backend": "sqlite"})
+    return jsonify(
+        {
+            "backend": "postgresql",
+            "host": u.host or "",
+            "port": u.port or 5432,
+            "database": u.database or "",
+        }
+    )
+
+
+@bp.get("/ready")
+def ready():
+    """Readiness: dependencies are actually usable (DB reachable, data dir
+    writable). Distinct from /status (liveness) so an orchestrator/healthcheck
+    can tell 'process running' from 'able to serve requests'. Returns 503 when a
+    dependency is down; body reports each check as ok/error (no internals)."""
+    checks = {}
+    ok = True
+
+    started = time.monotonic()
+    try:
+        db.session.execute(text("SELECT 1"))
+        checks["database"] = "ok"
+    except Exception:  # noqa: BLE001 - readiness must never leak a stack trace
+        checks["database"] = "error"
+        ok = False
+    checks["dbLatencyMs"] = round((time.monotonic() - started) * 1000, 1)
+
+    try:
+        d = current_app.config["attachments_dir"]()
+        # Unique probe file so concurrent readiness checks (2 workers) can't
+        # race to remove a shared name. Still exercises write + free-space.
+        fd, probe = tempfile.mkstemp(prefix=".readycheck-", dir=d)
+        try:
+            os.write(fd, b"ok")
+        finally:
+            os.close(fd)
+            os.remove(probe)
+        checks["storage"] = "ok"
+    except Exception:  # noqa: BLE001
+        checks["storage"] = "error"
+        ok = False
+
+    # Reported, but deliberately NOT part of `ok`: the REST API still serves
+    # with the MCP sidecar down, and a failing healthcheck would restart the
+    # whole container for it (the entrypoint already restarts MCP itself).
+    settings = current_app.config["SETTINGS"]
+    if not settings.MCP_ENABLED:
+        checks["mcp"] = "disabled"
+    else:
+        try:
+            with socket.create_connection(("127.0.0.1", settings.MCP_PORT), timeout=0.5):
+                checks["mcp"] = "ok"
+        except OSError:
+            checks["mcp"] = "down"
+
+    return jsonify({"ready": ok, "checks": checks}), (200 if ok else 503)
+
+
+@bp.get("/diagnostics")
+@login_required
+def diagnostics():
+    """Coarse, non-sensitive runtime facts for a user-initiated bug report.
+
+    Login-gated so it doesn't reveal AI-configured state to anonymous callers, and
+    deliberately returns only publishable facts — never secrets (API keys, provider
+    base URLs, the DB URL) or any inventory content — because the report they seed
+    becomes a PUBLIC GitHub issue."""
+    uri = current_app.config["SQLALCHEMY_DATABASE_URI"]
+    try:
+        from ..services.ai import provider_config
+        provider = provider_config.effective().AI_PROVIDER or "none"
+    except Exception:  # noqa: BLE001 - diagnostics must never 500
+        provider = "unknown"
+    return jsonify(
+        {
+            "app": "HomeHoard",
+            "dbBackend": "sqlite" if uri.startswith("sqlite") else "postgresql",
+            "aiProvider": provider,
+            "mcpEnabled": bool(current_app.config["MCP_ENABLED"]),
+            "authDisabled": bool(current_app.config.get("DISABLE_AUTH")),
+        }
+    )
+
+
+@bp.get("/settings/chat")
+@login_required
+def get_chat_settings():
+    """The default for streaming chat responses. Any member can read it (the client
+    also honours a per-browser override); only the instance admin sets it, as it is
+    one value for every household."""
+    from ..services.settings_store import get_overrides
+    val = (get_overrides().get("chat_streaming") or "").strip().lower()
+    return jsonify({"stream": val == "true"})
+
+
+@bp.put("/settings/chat")
+@owner_required
+def put_chat_settings():
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from ..services.settings_store import set_values
+    data = json_body()
+    stream = bool(data.get("stream"))
+    set_values({"chat_streaming": "true" if stream else "false"})
+    return jsonify({"stream": stream})
+
+
+def _job_ai_view(o) -> dict:
+    """UI view of the async-job AI settings. Never includes the API key value —
+    only whether one is stored."""
+    return {area: {"provider": o.get(f"{area}_provider", ""),
+                   "model": o.get(f"{area}_model", ""),
+                   "baseUrl": o.get(f"{area}_base_url", ""),
+                   "apiKeySet": bool(o.get(f"{area}_api_key", ""))}
+            for area in ("enrich", "organize")}
+
+
+@bp.get("/settings/ai/jobs")
+@owner_required
+def get_ai_job_settings():
+    """The async-job AI preference: a provider+model default for background work,
+    separate from chat. `enrich` = enrichment jobs; `organize` = categorize +
+    cluster. Blank provider = same as the chat provider. Instance-admin only."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from ..services.settings_store import get_overrides
+    return jsonify(_job_ai_view(get_overrides()))
+
+
+@bp.put("/settings/ai/jobs")
+@owner_required
+def put_ai_job_settings():
+    """Set the async-job AI preference. Body: {enrich:{provider,model},
+    organize:{provider,model}}. A blank provider means 'same as chat'.
+    Instance-admin only."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from ..services.ai import provider_config
+    from ..services.ai.url_guard import llm_url_ok
+    from ..services.settings_store import get_overrides, set_values
+
+    data = json_body()
+    pairs: dict[str, str] = {}
+    for area in ("enrich", "organize"):
+        blk = data.get(area)
+        if not isinstance(blk, dict):
+            continue
+        if "provider" in blk:
+            prov = str(blk.get("provider") or "")
+            if prov and prov not in provider_config.VALID_PROVIDERS:
+                return jsonify({"error": f"unknown provider '{prov}'"}), 422
+            pairs[f"{area}_provider"] = prov
+        if "model" in blk:
+            pairs[f"{area}_model"] = str(blk.get("model") or "")[:100]
+        if "baseUrl" in blk:
+            url = str(blk.get("baseUrl") or "").strip()[:300]
+            # Refused here as well as at the point of use: rejecting on save is
+            # what makes the mistake visible while the user is looking at the
+            # field, rather than days later in a failed job.
+            if url:
+                ok, err = llm_url_ok(url)
+                if not ok:
+                    return jsonify({"error": f"{area}: {err}"}), 422
+            pairs[f"{area}_base_url"] = url
+        # Blank means "leave the stored key alone" — the form never receives it
+        # back, so treating blank as a clear would wipe it on every save.
+        if blk.get("clearApiKey"):
+            pairs[f"{area}_api_key"] = ""
+        elif blk.get("apiKey"):
+            pairs[f"{area}_api_key"] = str(blk["apiKey"])
+    if pairs:
+        set_values(pairs)
+    return jsonify(_job_ai_view(get_overrides()))
+
+
+@bp.get("/currency")
+def currency():
+    return jsonify(CURRENCIES)
+
+
+def _instance_admin_or_403():
+    """The AI-provider config is instance-wide infrastructure — it overrides the HA
+    add-on options and drives outbound calls (Ollama URL, hosted-search key) shared by
+    every household. `owner_required` only proves ownership of the caller's OWN group,
+    so it would let any self-registered household's owner repoint that shared backend
+    (SSRF / cross-tenant leakage). Restrict to the founding household's owner, which
+    in the normal single-household add-on is simply the owner.
+    Returns a 403 response tuple when the caller isn't that admin, else None."""
+    # Group ids are random UUIDs, so "founding" is the earliest-created group
+    # (id as a stable tiebreaker), not the lexicographically-smallest id. Only a group
+    # with an owner someone can be counts: with auth on nobody can sign in as the shared
+    # local user, and the entrypoint's integration token creates that user's group at
+    # first boot, before anyone can register. Counting it, a default Docker install has
+    # no admin at all.
+    owned = (
+        db.session.query(Group.id)
+        .join(User, User.group_id == Group.id)
+        .filter(User.is_owner.is_(True))
+    )
+    if not current_app.config["DISABLE_AUTH"]:
+        owned = owned.filter(User.email != DEFAULT_EMAIL)
+    founding = owned.order_by(Group.created_at.asc(), Group.id.asc()).first()
+    if founding is None or g.current_user.group_id != founding[0]:
+        return jsonify({"error": "instance admin privileges required"}), 403
+    return None
+
+
+@bp.get("/settings/ai")
+@owner_required
+def get_ai_settings():
+    """Redacted view of the effective AI-provider config: active provider, its
+    base URL / model, whether a key + the web-search key are set, and the provider
+    list. No secret values. Instance-admin only."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from ..services.ai import provider_config
+    from ..services.ai.registry import list_providers
+
+    return jsonify({**provider_config.settings_view(), "providers": list_providers()})
+
+
+@bp.put("/settings/ai")
+@owner_required
+def put_ai_settings():
+    """Set the AI-provider overrides (provider / base URL / model / API key) plus the
+    Ollama web-search key. A blank API key is left unchanged (doesn't clobber a saved
+    one). The base URL is SSRF-guarded. Instance-admin only."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from ..services.ai import provider_config
+    from ..services.ai.url_guard import llm_url_ok
+
+    data = json_body()
+    provider = data.get("provider")
+    if provider is not None and str(provider) not in provider_config.VALID_PROVIDERS:
+        return jsonify({"error": f"unknown provider '{provider}'"}), 422
+    base_url = data.get("baseUrl")
+    if base_url:
+        ok, err = llm_url_ok(str(base_url))
+        if not ok:
+            return jsonify({"error": err}), 422
+    provider_config.set_overrides(
+        provider=str(provider) if provider is not None else None,
+        base_url=str(base_url) if base_url is not None else None,
+        model=str(data["model"]) if "model" in data else None,
+        api_key=str(data["apiKey"]) if data.get("apiKey") else None,
+        search_key=str(data["ollamaSearchKey"]) if data.get("ollamaSearchKey") else None,
+        clear_api_key=bool(data.get("clearApiKey")),
+    )
+    from ..services.ai.registry import list_providers
+    return jsonify({**provider_config.settings_view(), "providers": list_providers()})
+
+
+@bp.get("/settings/ai/providers")
+@owner_required
+def get_ai_providers():
+    """The provider list with availability + which is active. Instance-admin only."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from ..services.ai.registry import list_providers
+    return jsonify({"providers": list_providers()})
+
+
+@bp.post("/settings/ai/models")
+@owner_required
+def probe_ai_models():
+    """Live model list for the picker, using the values currently in the form
+    (provider/base URL/key) — falls back to the saved/env config. Instance-admin only."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    from ..services.ai import provider_config
+    from ..services.ai.url_guard import llm_url_ok
+
+    data = request.get_json(silent=True) or {}
+    base_url = data.get("baseUrl")
+    if base_url:
+        ok, err = llm_url_ok(str(base_url))
+        if not ok:
+            return jsonify({"error": err}), 422
+    eff = provider_config.probe_config(
+        provider=data.get("provider"), base_url=base_url, api_key=data.get("apiKey"))
+    return jsonify({"models": provider_config.list_models(eff)})
+
+
+@bp.get("/qrcode")
+@login_required
+def qrcode_gen():
+    import qrcode
+
+    data = request.args.get("data", "")
+    if len(data) > 1024:  # bound CPU/image size (QR practical limit is ~3KB)
+        return jsonify({"error": "data too long"}), 422
+    img = qrcode.make(data)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return send_file(buf, mimetype="image/png")
+
+
+# --- Import / Export -----------------------------------------------------
+@bp.get("/items/export")
+@login_required
+def export():
+    csv_text = export_items(current_group().id)
+    return Response(
+        csv_text,
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=homehoard.csv"},
+    )
+
+
+@bp.post("/items/import")
+@login_required
+@limiter.limit("6 per minute")
+def do_import():
+    file = request.files.get("csv") or request.files.get("file")
+    if file:
+        try:
+            text = file.read().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return jsonify({"error": "file is not UTF-8 text"}), 422
+    else:
+        body = request.get_json(silent=True)
+        text = body.get("data", "") if isinstance(body, dict) else ""
+        if not isinstance(text, str):
+            return jsonify({"error": "data must be a string"}), 422
+    if not text:
+        return jsonify({"error": "no csv data"}), 422
+    try:
+        count = import_items(current_group().id, text)
+    except CsvImportError as exc:
+        # CsvImportError messages are curated validation strings (see
+        # csv_io.py) with no file content or internals, so they're safe to
+        # return to the client. Still log for observability.
+        current_app.logger.warning("CSV import validation failed: %s", exc)
+        return jsonify({"error": str(exc)}), 422
+    return jsonify({"imported": count}), 201
+
+
+# --- Reporting -----------------------------------------------------------
+@bp.get("/reporting/bill-of-materials")
+@login_required
+def bill_of_materials():
+    csv_text = export_items(current_group().id)
+    return Response(
+        csv_text,
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=bom.csv"},
+    )
+
+
+# --- Actions (maintenance/cleanup helpers) -------------------------------
+@bp.post("/actions/ensure-asset-ids")
+@login_required
+def ensure_asset_ids():
+    gid = current_group().id
+    items = (
+        vault.visible(db.session.query(Item))
+        .filter_by(group_id=gid)
+        .order_by(Item.created_at.asc())
+        .all()
+    )
+    next_id = 1
+    completed = 0
+    # From every row: an id a hidden item holds can't be given out again.
+    used = {a for (a,) in db.session.query(Item.asset_id).filter_by(group_id=gid) if a}
+    for i in items:
+        if not i.asset_id:
+            while next_id in used:
+                next_id += 1
+            i.asset_id = next_id
+            used.add(next_id)
+            completed += 1
+    try:
+        db.session.commit()
+    except IntegrityError:
+        # A concurrent create grabbed one of these ids first (the partial unique
+        # index caught it). Roll back and report a retryable conflict rather than 500.
+        db.session.rollback()
+        return jsonify({"error": "asset ids changed concurrently, please retry"}), 409
+    return jsonify({"completed": completed})
+
+
+@bp.post("/actions/ensure-import-refs")
+@login_required
+def ensure_import_refs():
+    import uuid
+
+    items = vault.visible(db.session.query(Item)).filter_by(group_id=current_group().id).all()
+    completed = 0
+    for i in items:
+        if not i.import_ref:
+            i.import_ref = uuid.uuid4().hex[:8]
+            completed += 1
+    db.session.commit()
+    return jsonify({"completed": completed})
+
+
+@bp.post("/actions/zero-item-time-fields")
+@login_required
+def zero_time_fields():
+    items = vault.visible(db.session.query(Item)).filter_by(group_id=current_group().id).all()
+    completed = 0
+    for i in items:
+        for attr in ("purchase_date", "sold_date", "warranty_expires"):
+            val = getattr(i, attr)
+            if val and (val.hour or val.minute or val.second):
+                setattr(i, attr, val.replace(hour=0, minute=0, second=0, microsecond=0))
+                completed += 1
+    db.session.commit()
+    return jsonify({"completed": completed})
+
+
+@bp.post("/actions/set-primary-photos")
+@login_required
+def set_primary_photos():
+    items = vault.visible(db.session.query(Item)).filter_by(group_id=current_group().id).all()
+    completed = 0
+    for i in items:
+        photos = [a for a in i.attachments if a.type == "photo"]
+        if photos and not any(a.primary for a in photos):
+            photos[0].primary = True
+            completed += 1
+    db.session.commit()
+    return jsonify({"completed": completed})
+
+
+@bp.post("/actions/generate-thumbnails")
+@login_required
+def generate_thumbnails():
+    """Backfill photo thumbnails for photos uploaded before the pipeline existed.
+
+    Idempotent: photos that already have a thumbnail are skipped, so re-running
+    (or running concurrently with fresh uploads) is always safe.
+    """
+    from ..services import thumbnails
+
+    return jsonify(thumbnails.backfill(current_group().id))
+
+
+# --- Assets --------------------------------------------------------------
+@bp.get("/assets/<asset_id>")
+@login_required
+def get_by_asset(asset_id):
+    from ..schemas.serializers import item_summary
+
+    # Accept "000-001" or raw integer
+    try:
+        if "-" in asset_id:
+            hi, lo = asset_id.split("-")
+            num = int(hi) * 1000 + int(lo)
+        else:
+            num = int(asset_id)
+    except ValueError:
+        return jsonify({"error": "invalid asset id"}), 422
+    # Through the vault: asset ids are sequential, so an unfiltered lookup
+    # would enumerate hidden items one id at a time while locked.
+    items = (
+        vault.visible(db.session.query(Item))
+        .filter_by(group_id=current_group().id, asset_id=num)
+        .all()
+    )
+    return jsonify(
+        {"items": [item_summary(i) for i in items], "total": len(items)}
+    )
+
+
+def _whole_database_denied():
+    """For the routes that hand over the whole database: every household's rows are in
+    it, so `owner_required` isn't enough, and so are hidden rows, and a locked vault
+    returns nothing. Returns a 403 response tuple unless the caller is the instance
+    admin and, while their household has hidden items, this session is unlocked. Only
+    their own vault counts: if another household's could stop this, anyone could turn
+    off the operator's backup by registering."""
+    denied = _instance_admin_or_403()
+    if denied:
+        return denied
+    group = current_group()
+    if vault.hidden_count(group.id) and not vault.is_unlocked(group):
+        how = ("Unlock the vault on the Items page, then try again. Forgotten the passphrase? "
+               "Items > Reset vault deletes them instead, and a" if vault.configured(group)
+               else "Set a vault passphrase on the Items page, unlock with it, then try again. A")
+        return jsonify({"error": f"This copy would include your hidden items. {how} Home "
+                                 "Assistant or scripts/backup.py backup still covers "
+                                 "everything."}), 403
+    return None
+
+
+@bp.post("/migrate/postgres")
+@owner_required
+@no_api_key
+def migrate_postgres():
+    """Copy the whole SQLite database into an EMPTY PostgreSQL target, then the
+    operator sets HBOX_DATABASE_URL + restarts to run on it. Instance-admin only, and
+    refused while the vault is locked (see GET /backup); never touches the SQLite source."""
+    denied = _whole_database_denied()
+    if denied:
+        return denied
+    from ..services.db_copy import (
+        DbCopyError,
+        TargetNotEmpty,
+        migrate_sqlite_to_postgres,
+    )
+
+    source = current_app.config["SQLALCHEMY_DATABASE_URI"]
+    if not source.startswith("sqlite"):
+        return jsonify({"error": "HomeHoard is already running on an external database."}), 400
+    target = ((request.get_json(silent=True) or {}).get("targetUrl") or "").strip()
+    if not target:
+        return jsonify({"error": "targetUrl is required"}), 400
+    try:
+        report = migrate_sqlite_to_postgres(source, target)
+    except TargetNotEmpty as e:
+        return jsonify({"error": str(e)}), 409
+    except DbCopyError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:  # noqa: BLE001 — surface connection/other failures to the user
+        # Sanitize: a psycopg connection error echoes the DSN back, which carries
+        # the target Postgres PASSWORD. Redact before it reaches the response.
+        from ..services.ai.base import safe_upstream_detail
+        return jsonify({"error": f"Migration failed: {safe_upstream_detail(e)}"}), 400
+    report["next"] = ("Data copied. Set HBOX_DATABASE_URL to this Postgres URL and "
+                      "restart HomeHoard to run on it.")
+    return jsonify(report)

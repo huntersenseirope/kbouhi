@@ -1,0 +1,550 @@
+# Changelog
+
+## 1.1.62
+
+- Maintenance release.
+
+## 1.1.61
+
+- Maintenance release.
+
+## 1.1.60
+
+- Maintenance release.
+
+## 1.1.59
+
+- Maintenance release.
+
+## 1.1.58
+
+- **Photo previews are made only for JPEG, PNG, WebP and GIF** (phone
+  multi-picture JPEGs included), so a crafted upload can't reach the image
+  library's other decoders. A TIFF, BMP or AVIF photo still uploads and
+  downloads as before but gets no preview: its card loads the full-size file
+  (Chrome and Firefox can't display a TIFF, so that card stays blank);
+  previews already made are kept.
+
+## 1.1.57
+
+- **The vault can now be unlocked through Home Assistant.** Behind Ingress, and
+  with `disable_auth` on, the right passphrase was refused as incorrect, on the
+  vault screen and through the assistant. Through Home Assistant an unlock belongs
+  to your HA user: your phone and laptop share it, and another HA user stays locked.
+  With `disable_auth` on and no Home Assistant identity (the app's port reached
+  directly, or any MCP client), there is one shared local user, so one unlock opens
+  the vault for everyone reaching it until someone locks it or 12 hours pass.
+- **A locked vault now hides everything** — including the hidden-items list,
+  placement suggestions and the assistant's by-id lookups. Unlocking is per
+  household and per sign-in or API key, so with auth on, one key's unlock never opens
+  another caller's vault. Passphrase guesses are limited per person as
+  well as per session, whether typed on the vault screen, into the assistant or
+  when changing the phrase, and for the household as a whole, so new accounts bring
+  no fresh guesses; that is twice one person's allowance, so one person can't use it
+  up. Hidden items no longer show up in asset-tag lookups.
+- **Hidden items stay hidden in their QR codes too.** While the vault is
+  locked, a hidden item's QR code no longer appears in the QR list or the label
+  picker, and scanning it finds nothing; before, its name, description, asset
+  id and price could be read there. Making or deleting a QR code on a hidden
+  item is refused until you unlock the vault. While locked, a code on a hidden item
+  reads as free, so you can link it to something else, and once unlocked a scan opens
+  whichever was linked first.
+- **More of the app now respects a locked vault.** A hidden item's photos, files
+  and videos can't be opened by link. Its custom fields and AI suggestions no
+  longer show, bin, label and location counts and totals leave it out, and it no
+  longer appears as another item's parent or part. Chat history reads as a
+  placeholder wherever the assistant looked up a hidden item, ran with the vault open
+  or tried a passphrase, and for what followed such a turn before the item was
+  hidden, so the assistant can't be asked to repeat it. What you type while locked
+  comes back as you typed it. Chats from before this update didn't record any of that,
+  so while anything is hidden they read as a placeholder until you unlock. Bulk
+  "describe items" no longer sends hidden items' names to web search, and
+  the maintenance actions on the Tools page leave hidden items alone while locked.
+- **API keys can no longer take the whole database.** The full backup and the
+  Postgres migration now need a signed-in owner, so a read-only key or the Home
+  Assistant integration's token can't carry a locked vault away. Nor can a key be
+  traded for a signed-in session, which also let a read-only key write, whether by
+  refreshing or by changing the password. A key can't reset the vault or change the
+  account's email or password, and can't make a new key that reaches further or lasts
+  longer than it does. Wrong guesses at the current password are now limited.
+- **Someone who registers can no longer take everyone's data.** With registration
+  open, the default outside the add-on, anyone could create an account, which made
+  them the owner of a new household, and then download the full backup (every
+  household's items and files, with password and API key hashes) or copy it all to
+  their own Postgres server. Both now need the owner of the install's first
+  household, which on a standalone install is whoever registered first. So do seeing
+  where the database lives and changing the default for streaming chat replies. Other
+  households' owners lose the full backup; CSV export still covers their own items.
+  The add-on, which has registration off and one household, is unaffected.
+- **On a standalone Docker install, whoever registered first can now edit the AI
+  provider.** The app made a household of its own at first boot, which counted as
+  the first, so the AI cards were hidden from everyone. Set through the environment,
+  it kept working either way.
+- **A locked vault now covers the full backup and the Postgres migration too.**
+  Both copy hidden items, so while you have any they ask you to unlock the vault
+  first. If you've forgotten the passphrase, resetting the vault deletes the hidden
+  items and both work again. Home Assistant's own backups and `scripts/backup.py` on
+  the host read the files directly, so they still include everything: keep those
+  somewhere safe.
+- **You can now reset the vault from the Items page, and it removes what it says it
+  does.** Household owners get a **Reset vault** button once a passphrase is set, as the
+  add-on's API can't be reached any other way. (Before one is set, setting it shows what
+  members have hidden, so nothing needs deleting.) It deletes the hidden items for good,
+  so take a Home Assistant backup first if you might want them. Their files, QR codes
+  and AI suggestions go too, as do the passphrase and every open unlock. In chat history
+  it overwrites any turn where the assistant looked one up or was asked to unlock, and
+  the later turns of that chat, except those run locked after the item was hidden; in
+  chats from before this update, every later turn. Other chats are left alone. A full
+  backup downloaded afterwards no longer carries any of it, and if a file can't be
+  removed from the disk the reset says so. If someone hides or unhides something while
+  you're deciding, it deletes nothing and asks you to look again. Opening and closing
+  its dialog doesn't use up the five resets an hour.
+- **Changing the vault passphrase now closes every open unlock**, yours included, so
+  you can shut out someone who has the old one.
+- **A passphrase given to the assistant is handled more carefully.** With streaming
+  replies on, the phrase you typed when it asked went to your AI provider and into the
+  chat history, where another member could read it and open the vault. It now goes
+  straight to the vault, as it always did without streaming. A phrase written into a
+  request does reach your provider, but the history no longer keeps it.
+- **Signing out now closes your vault unlocks.** The button didn't, whatever the docs
+  said.
+- **A trailing space no longer gets the right passphrase refused**, and setting one no
+  longer ends in a red error though it worked. Owners now find **Set vault passphrase**
+  on the Items page before anything is hidden.
+- **The full backup holds only files something still points at**, so it can't carry a
+  deleted item's photo. On a damaged database it still works, and if it can't tell
+  which files those are, it takes them all, as it always did.
+- **Restoring an unlocked CSV export keeps hidden items hidden.** It marks them in a
+  new `HB.hidden` column.
+- **Deleting a place or a bin while locked no longer loses track of a hidden item in
+  it.** The item's notes say where it was. Nor can an item be put inside itself any
+  more, which could stop a vault reset from working.
+- **An item with a linked video opens again**, and a failed AI request now shows an
+  error you can read, rather than claiming AI isn't set up and dropping your message.
+- **Hiding, unlocking and locking through the assistant no longer end in an
+  error.** The action worked, but the reply and that turn of the chat were lost.
+  Passphrases the assistant tries now count against the same limit as the vault
+  screen.
+- A QR code or barcode that something you can see already holds is refused, as before;
+  another household's codes no longer get in the way, and one that clashes with a
+  generated tag no longer fails with a server error.
+- Expired API keys are refused on every path, including through the MCP
+  server.
+- Rate limits are per account rather than per address, so one person can't
+  lock the whole household out behind Home Assistant. A new `proxy_hops`
+  option is available for reverse-proxy deployments.
+- The assistant previews a merge and asks before combining two items.
+- **Merging two items keeps the duplicate's QR codes.** They were deleted with it, so a
+  printed code scanned as nothing; now it opens the item it was merged into, and undoing
+  the merge gives it back.
+- The backup hook refuses to follow symbolic links inside the data directory;
+  a tampered backups folder fails the backup loudly.
+- The MCP server rejects oversized and cross-site browser requests and no
+  longer writes key fragments to its logs.
+- Importing a malformed or non-UTF-8 CSV explains what's wrong instead of
+  failing; imports are capped at 10 000 rows. A price of NaN or Infinity is
+  rejected instead of being saved as 0.
+- AI provider errors show a reference instead of the provider's raw message;
+  AI source links are limited to http(s); attachment labels are validated and
+  a missing attachment file reports "not found". A file whose name runs past 218
+  characters can now be attached, where it failed with an error; its title is
+  shortened to 200 characters.
+- DOCS gains a "Security notes" section.
+
+## 1.1.56
+
+- **The daily digest can check overdue loans back in.** Items that are out and past
+  due now appear in an "Overdue for return" section of the daily digest (with borrower
+  and days overdue), and uniquely-named ones get a **Returned** button in the
+  notification that checks the item in through the existing check-in route. Ambiguous
+  names stay text-only, and the three-button cap is shared with Bought/Done.
+
+- **See what is due back before it is overdue.** An item checked out with a due
+  date in the next three days now shows a **Due soon** badge with that date on
+  the **Checkouts** page, and the daily digest (and so its Home Assistant
+  notification) names it in a "Due back within 3 days" line. An item that is
+  already overdue keeps its **Overdue** badge and is never counted twice.
+- **A getting-started checklist for a brand-new household.** While your
+  inventory is still empty, the Dashboard shows a three-step checklist — create
+  your household, add your first item, open the inventory report. Each step ticks
+  off as you finish it and links straight to what's next, and the checklist stops
+  showing once your first item exists. It reads data the app already has;
+  nothing extra is stored.
+- **The frontend test setup no longer trips over Node's own storage globals.**
+  The shared setup installs in-memory `localStorage` / `sessionStorage` only where
+  the environment has no usable one, so the checklist's tests pass on Node 22+,
+  where an inert `localStorage` would otherwise shadow happy-dom's working
+  storage and every read would come back `undefined`.
+
+- **A Reports page, with more than one report to choose from.** The inventory
+  report is now one of several: **Reports** lists what the app can produce — the
+  inventory valuation & insurance summary, an attention digest of what needs a
+  look right now, an item data-completeness breakdown, and the expiring & stale
+  items list — and each opens on its own page. The inventory report, its
+  printable layout and its CSV export work as before. Reports are added by
+  registering them on the backend, so the page always lists exactly what the
+  app can build.
+
+- **Data-completeness gaps now deep-link into the item list.** The inventory
+  report's data-completeness card lists each missing key fact (value, photo,
+  location, label, warranty date, purchase date) with its missing count, and each
+  gap is now a link into **Items** filtered to just the items lacking it
+  (`?missing=<gap>`). The item list reads that query param, shows the active gap
+  as a filter with a clear-control, and the report and list share one gap
+  vocabulary so they can't drift: a gap's count and the items its link lists are
+  checked against each other, so they can't disagree.
+- **The Report page now lists what needs your attention.** The inventory
+  report's **Attention** section renders the ranked rows the backend already
+  computes — expired or expiring warranties, items still checked out past
+  their due date, and items missing key facts — each with its severity, the
+  specific gap, the due date and a one-tap link to the item. An inventory with
+  nothing to report shows its all-clear line instead.
+- **The inventory report shows what falls due, and when.** A new **Needs
+  attention** card on the Report page lists warranties about to lapse and items
+  still out on loan, bucketed against your household's local day: **Expired**,
+  **This week** (through the next 7 days) and **This month** (through the next
+  30), each row linking to the item. Anything due later, a lifetime warranty or
+  an item that is not actually lent out is left out, and an inventory with
+  nothing due shows a single "Nothing due" line.
+- **Warranty "expiring soon" now turns over on your local day.** The Report
+  page measured its "expiring soon" window against UTC's clock while the
+  Home Assistant alert digest used the household's local calendar day, so
+  near midnight — or outside UTC — the two could disagree and a warranty
+  could start or end its warning a day early or late. Both now follow one
+  local-day rule: a warranty turns "expiring" and then "expired" on the day
+  you actually see it, and the Report page and the digest always agree.
+- **Choose your label size when printing QR labels, and get that size.**
+  **Tools → QR label sheet** now offers three layouts: address labels 3 across
+  (63.5×38.1 mm), small labels 4 across (50.8×25.4 mm) and large labels 2
+  across (101.6×50.8 mm). The sheet prints with no page margin, so each label
+  comes out at its stated size when you print at 100% scale (not "Fit to
+  page"); the first label starts at the top-left corner of the page. The large
+  layout also prints each item's asset id under its name (an item without one
+  prints nothing extra; **Tools → Ensure asset IDs** assigns any that are
+  missing), and the layout you pick is remembered in that browser. If a QR
+  image can't be loaded, printing is held until you try again or deselect it,
+  so a label can't come out without its code. The chat button and any pop-up
+  messages no longer print over the labels, and the text prints black on white
+  even with a dark theme.
+- **One-tap restock.** Each row on the Restock page has a "Bought N" button: one
+  tap adds what you bought to the item's count. The row then stays put with an Undo
+  button, so nothing moves under your finger while you work down the list, and it
+  drops off when you next open the page. An item kept in more than one place can't
+  be recorded in one tap: the tap changes nothing and the row becomes a link to the
+  item, so you can say where the new stock went.
+- **Buying what the Restock list suggests now takes the item off it.** An item with
+  only a Min quantity (or a Target no higher than its Min) used to suggest just enough
+  to reach the Min, where it still counted as low and stayed listed. It now suggests
+  one more, so "buy 5" can read "buy 6" on the Restock page, in the Home Assistant
+  to-do list and in notifications. Set a Target to buy up to a specific number.
+
+- **Inventory report: see what’s missing before you hand it to the insurer.**
+  The **Report** page now carries a **Data completeness** card beside the warranty
+  summary. It lists the key facts your items are missing — value, photo, location,
+  label, warranty date and purchase date — with a missing count each, and offers a
+  filter link per gap that narrows the item list to the items lacking it.
+
+- **Security updates.** Pillow 13 fixes dozens of image-decoder flaws, some of
+  them reachable just by uploading a photo, and the MCP library fixes 4 more.
+  Also updates SQLAlchemy to 2.1 and the other backend and frontend libraries.
+- **A data folder with something like `%20` in its name keeps working.** The
+  SQLAlchemy update would otherwise have opened a different, empty database. The
+  add-on's `/data` was never affected.
+- **Deal with low stock and overdue maintenance from your phone.** Import the
+  new *HomeHoard daily digest* blueprint (see the Documentation tab) and you get
+  one notification a day, only when there is something to report, listing what
+  is running low and what maintenance is overdue. Its buttons act right there:
+  **Bought 11 AA batteries** adds those 11, **Done** marks the maintenance done
+  and schedules the next occurrence. An old button can't do damage: it changes
+  nothing once the job is done or the item is no longer low. Needs the HomeHoard
+  integration and the Companion app.
+- **New sensor: Restock needed**, the number of items running low, with the list
+  as an attribute.
+- **Sold and archived items stop nagging.** They no longer appear on the restock
+  list, in overdue maintenance, on the Home Assistant calendar or in notifications.
+- **Tighter vault.** Hidden items now stay out of the lists Home Assistant keeps
+  (restock, recently added, checked out) even if the vault was unlocked with the
+  integration's own key. Because the Dashboard reads the same data, its restock
+  count and overdue lends leave them out too, even while you are unlocked. Looking
+  up a hidden item by its id no longer finds it while the vault is locked.
+- **The digest can say how overdue a checkout is.** The Home Assistant summary
+  now carries a whole-days-overdue count (`daysOverdue`) on every checked-out
+  item — 0 when not overdue — so the daily digest can show "3d overdue" and
+  rank the most overdue items.
+
+## 1.1.55
+
+- Maintenance release.
+
+## 1.1.54
+
+- **Restoring a Home Assistant backup never has to guess.** While HA archives
+  the add-on, saves are briefly refused with a clear message (reads keep
+  working), so the consistent database copy in the backup is always the one a
+  restore uses.
+- You can change your password from the user menu.
+
+## 1.1.53
+
+- **Home Assistant backups no longer restart the add-on.** While it runs, the
+  backup also carries a consistent copy of the database, which a restore
+  prefers; a backup of a stopped add-on still contains the database. A stale
+  copy left by an interrupted backup is cleaned up automatically. (Postgres
+  users: keep using pg_dump.)
+- **Changing your password now signs out every other session**, and API keys
+  can be given an optional expiry date — enforced for the web API and the MCP
+  server alike.
+- HomeHoard picks up your Home Assistant time zone at start-up (override with
+  `HBOX_TZ`). Stored timestamps stay UTC and item dates are never shifted; but
+  overdue maintenance, expiring warranties and overdue lends now roll over at
+  midnight in your zone instead of UTC.
+- Stopping the add-on during the first seconds of boot is honoured instead of
+  being ignored until the kill timeout.
+- The web app can be installed to a phone's home screen when opened directly
+  (outside Home Assistant).
+
+## 1.1.52
+
+- **Your lists stay current.** A list refreshes right after you save, loads no
+  longer overlap and overwrite each other, and background sync stops when you
+  sign out.
+- Background refreshes no longer clear a bulk selection or an edit you're in the
+  middle of, the list stays on screen while you filter it, and the delete
+  confirmation names the items it will delete.
+- The barcode scanner turns the camera off if you close it before it finishes
+  starting, offers Retry when it can't start, loads its reader in advance so it
+  opens faster, and says plainly when linking a code is unavailable.
+- The assistant panel announces new replies to screen readers and puts focus
+  where you expect when it opens and closes.
+- Reports: purchase dates display correctly, the currency symbol recovers if it
+  failed to load at start-up, and picker fields no longer act after you've moved
+  on from them.
+- **When your session expires you get a banner, not a broken page.** Signing in
+  again returns you to the page you were on.
+- Typing the wrong vault passphrase no longer signs you out.
+- MCP tool calls now act as the household that owns the API key, and a
+  read-only key stays read-only there too.
+- Home Assistant discovery waits until HomeHoard is ready, and rediscovery
+  updates the existing entry instead of adding a duplicate.
+- Behind the scenes: the secret scanner's test allowlist is anchored to exact
+  values, CI tests the integration on Home Assistant 2024.11.0 and the latest
+  release, and backend dependencies are pinned.
+- **Upgrades are safer.** Before migrating an existing database HomeHoard saves
+  a copy to `/data/backups/pre-upgrade-*.db` (the last two are kept) and refuses
+  to upgrade if that copy can't be written. Stopping the add-on during start-up
+  no longer kills it mid-migration. Home Assistant backups now stop HomeHoard
+  for a few seconds so the backup holds a consistent copy of your database —
+  expect a brief restart during nightly backups.
+- Fixed: installing on PostgreSQL no longer fails during database setup with
+  "default expression is of type integer". CI now boots a fresh install against
+  a real PostgreSQL on every change.
+- If you run the MCP server outside the add-on with your own API key as its
+  token, keyed tool calls are now rejected; the server says so at start-up.
+  Leave the token unset to use the integration token.
+- **Keyboard and screen-reader users can now get around.** Item, bin and
+  location cards are real links with a visible focus ring; every page has a
+  heading and its own browser-tab title, focus moves to it when you change
+  page, Back restores your scroll position; the account menu closes with Esc
+  or a click outside; notifications are announced, pause while you hover
+  them, and old errors clear when you change page; photos have descriptions;
+  maintenance status reads "Overdue"/"Done"/"Scheduled" rather than relying
+  on colour; the sign-in form works with password managers and Enter.
+- Confirmation dialogs close when you navigate away instead of lingering over
+  the next page. If the server fails or the network drops mid-chat you get a
+  clear message, and one garbled line from the AI no longer cuts off the reply.
+- Settings that fail to load now say so and can be retried, with Save disabled
+  until they do, so a network hiccup can't overwrite your real AI or chat
+  settings with defaults. Vault status failures are shown instead of hidden.
+- The "move an existing item" and scan-to-link pickers search all your items
+  instead of stopping silently at 500, and Duplicates says when it only
+  checked part of a large inventory.
+- Sign-up, profile and location forms reject malformed input with a clear
+  message instead of a server error, and the built-in Home Assistant and
+  local account addresses can no longer be claimed. The login response no
+  longer includes the unused `attachmentToken` field.
+- Faster page loads in open/ingress mode: the legacy-password safety check
+  runs once per user instead of on every request, and a busy database no
+  longer turns a valid API-key request into an error.
+- Locations and the Home Assistant summary load faster for large households
+  (counts come from the database instead of loading every item), hidden items
+  no longer show up in the summary's per-location counts while the vault is
+  locked, a corrupted location hierarchy can't crash the location tree, and
+  the HA calendar accepts start/end times with any UTC offset.
+- The assistant no longer passes internal error details (which could include
+  connection strings) to the AI model or into chat history when a tool fails;
+  you see "internal error, ref <id>" and the same id appears in the add-on
+  log. Validation messages still come through so the assistant can correct
+  itself.
+- A notifier that fails to send now logs a warning with the error type and
+  provider, never the URL or its token. Login and registration rate limits
+  are covered by tests (the limit applies per server worker, so the effective
+  limit is twice the configured value).
+- The app's initial download is about 19% smaller: the scanner, search,
+  create and bug-report dialogs load on demand.
+- Behind the scenes: CI now boots the container on an older database to prove
+  an upgrade takes a backup first and keeps your data, checks that stopping
+  during start-up exits cleanly and that the voice/MCP server comes back after
+  a crash; the container healthcheck follows `HBOX_PORT`; the Documentation
+  tab gains "Backup and restore" and "Time zone" sections and the voice-sentence
+  install steps, and corrects where data is stored (`/data`) and what
+  `log_level` hides; chat sessions, background jobs, AI suggestions and
+  notifiers all use the shared household check and the cross-household test
+  now covers them, foreign ids in request bodies, and another member's
+  notifiers.
+
+## 1.1.51
+
+- **Read this before updating: quantities are now exact decimals.** On first
+  start after the update HomeHoard rebuilds its quantity tables and rounds every
+  stored quantity to 3 decimal places, so a large inventory can take a little
+  longer to come up once. Afterwards 0.1 + 0.2 really is 0.3, and a quantity
+  with more than 3 decimals (or a yes/no value) is rejected with a clear error
+  instead of being stored as-is.
+- **Timestamps from the API now carry an explicit UTC offset** (`+00:00`).
+  If you wrote an automation or script that parses HomeHoard dates, check it
+  still does. Dates in the app no longer show a day early west of UTC.
+- **The MCP (assistant/voice) server restarts itself if it crashes**, instead of
+  staying down until you restart the add-on, and `/ready` reports whether it is
+  up.
+- New option `mcp_require_key`: turn it on to require an API key for every MCP
+  request, even from inside Home Assistant. Off by default, so nothing changes
+  unless you set it.
+- **Security fixes.** Read-only API keys are now enforced on every route, not
+  just most of them. Printing QR labels no longer runs script hidden in an item
+  name. The barcode lookup URL is validated before it is used. Error messages
+  no longer echo internal details such as AI provider responses.
+- If login is disabled and HomeHoard is reached outside Home Assistant, the app
+  and the log now warn you that anyone who can reach that port has full access.
+- **Easier to use with a keyboard, touch screen or screen reader:** larger tap
+  targets, labelled icon buttons, dialogs that keep focus and close with Esc,
+  list rows you can tab to, and error messages that are announced.
+- Detail pages show loading, error and not-found states instead of a blank
+  screen, a mistyped address shows a proper not-found page, and buttons say what
+  they are doing while they work ("Saving…").
+- Faster: location and bin lists load in fewer queries, pages load on demand,
+  and the bin item picker searches as you type.
+- Home Assistant discovery retries in the background if Home Assistant isn't up
+  yet when the add-on starts.
+- The companion integration now needs **Home Assistant 2024.11.0 or newer**.
+- You stay signed in across this update.
+
+## 1.1.50
+
+- **New: a vault for items you'd rather nobody saw.** Mark an item hidden and it
+  disappears from every list, search, count, price total, export, HA sensor,
+  notification and assistant answer until you unlock it with a passphrase you
+  set. Ask the assistant to "unhide my items", give the phrase, and they stay
+  visible until you say "lock" (or log out, or 12 hours pass). Unlocking applies
+  to the session you did it in, so unlocking on a laptop doesn't reveal anything
+  on a phone, and an API token never inherits it.
+- **If you forget the vault passphrase, it cannot be recovered** — it is stored
+  only as a hash. You can reset the vault, but doing so **permanently deletes
+  everything in it**; the reset previews a count first and needs an explicit
+  confirmation. It deletes rather than re-keying deliberately, so that an owner
+  cannot simply re-key their way into reading it.
+- **The vault is access control inside the app, not encryption.** Hidden items
+  are still stored as ordinary rows, so anyone with your database file, a backup
+  or an admin API token can read them regardless. And if you unlock by chatting
+  with the assistant, the passphrase goes to your LLM provider and stays in the
+  chat history — unlock from the UI if that matters to you.
+
+- **HomeHoard now checks its settings before it starts.** If something is wrong
+  — a typo in an option, a port already in use by the MCP server, an unusable
+  database URL — it says so in the log, lists *every* problem at once, and stops
+  instead of starting up and failing later in a way that looks like a bug.
+- **Read this before updating if you edited options by hand.** A setting that
+  isn't a valid yes/no (something like `maybe`) used to be quietly treated as
+  "no". It is now an error, so an add-on that has been running on a typo will
+  refuse to start until you correct it. The log names the option and what it
+  accepts. Options set through the Configuration tab are unaffected.
+- The startup log now shows which settings are non-default and where each came
+  from (add-on option, environment, or built-in), which is the fastest way to
+  answer "but I set that". Passwords, keys and database URLs are redacted —
+  including credentials embedded in a provider URL.
+- Fixed: with an incomplete options file, self-registration could be left
+  enabled when it should have been off.
+
+## 1.1.0 — Stable release
+
+A stability milestone bringing this cycle's work together.
+
+- **Faster capture.** Scan a barcode to create a bin, snap a photo when creating an
+  item, and stock the same item in a bin more than once (quantities combine). Camera
+  photos now save the right way up, and search no longer jumps you off the item
+  you're on.
+- **One database, one AI setup across your apps.** Auto-provision HomeHoard's database
+  on the **Shared PostgreSQL** add-on (opt-in — `use_shared_postgres`), copy AI provider
+  settings between HomeHoard / Edibl / myMeal (optionally including the key), and a
+  Database-page helper for pointing all three at one Postgres.
+- **MCP, reachable and safe.** Expose the MCP server outside Home Assistant behind
+  per-client, revocable API keys (`mcp_expose_external` + a new mapped port). Every key
+  now has an **access class — Read-Only or Read-Write** — and a scope (Full / REST /
+  MCP), enforced on both the API and the MCP tools.
+- **Report a bug from chat.** The assistant walks you through a short report and opens
+  a prefilled GitHub issue; streaming replies are a Settings toggle.
+- **Understand scanned barcodes (1D + 2D).** Items now carry a product barcode,
+  and scanning distinguishes 1D product codes (UPC/EAN/Code128…) from 2D codes
+  (QR/DataMatrix…). Scanning a code you've saved on an item jumps straight to it.
+  With the new `barcode_lookup` option on, scanning an unknown product identifies
+  it online (product DB → Open Food Facts → Ollama web-search) and prefills the
+  new item's name — all still optional and off by default; scans resolve your own
+  tags and items offline either way. New `barcode_lookup` / `barcode_db_key`
+  add-on options. You can also type or paste a barcode straight onto an item from
+  its detail page, and the barcode now round-trips through CSV import/export
+  (new `HB.barcode` column).
+
+## 1.0.10
+
+- **The same item in multiple places.** An item can now be stocked across several
+  bins/locations with a quantity in each (e.g. "20 AA batteries: 8 in the kitchen
+  drawer, 12 in the garage bin"), rolling up to a total. The item page has a
+  **Placements** section to add, edit, move, and remove placements; a bin or
+  location now shows each item's quantity **there**; and item cards note "in N
+  places". Assist/MCP can add a placement and read where things are stocked by
+  voice. Existing items are migrated automatically (each becomes one placement),
+  and single-placement items work exactly as before.
+
+## 1.0.8
+
+- **Multi-user behind Home Assistant.** Each HA user now gets their own HomeHoard
+  identity (auto-provisioned from the ingress sign-in), all sharing one
+  household — so items, bins, and locations are shared but identity is
+  per-person. The **first** user is the **owner** and can change household config
+  (API keys, household name/currency, invitations); everyone else is a **member**
+  with full inventory use. Trust boundary enforced: the identity headers are
+  honored only from the Home Assistant Supervisor proxy — a forged header from a
+  directly published port is ignored. Standalone installs are unchanged.
+
+## 1.0.0
+- **First stable release.**
+- **Nested locations / multi-site support** — sites (homes, storage lockers,
+  rentals) with rooms, shelves, and bins nested inside, as a navigable tree.
+- **Free-text create flow** — natural-language quick-add, create-on-the-fly
+  bin/location pickers, and one-tap suggested placements.
+- **Bulk item actions** (move / label / archive / delete).
+- **API tokens + in-app Home Assistant page** so a standalone (auth-enabled)
+  instance can connect the HA integration; the integration now sends its token
+  on every call (sensors **and** calendar).
+- **`suggest_placement` MCP tool** — "where should this go?" (13 MCP tools).
+- MCP + an LLM Assist pipeline is now the recommended voice/chat path.
+
+## 0.2.0
+- **Rebrand: Shelfie is now HomeHoard.** New name, add-on slug (`homehoard`),
+  image (`ghcr.io/amantux/homehoard`), and companion integration domain
+  (`homehoard`). If you ran the old add-on/integration, reinstall under the new
+  name. Fresh database — start hoarding!
+
+## 0.1.1
+- **Fix: add-on failed to install (`manifest unknown`, 404).** The add-on is now
+  published to GHCR under a version tag that matches `config.yaml`, so Supervisor
+  can pull `ghcr.io/amantux/homehoard:<version>`.
+- CI now auto-bumps the patch version on every push and publishes a matching
+  multi-arch image (amd64 + aarch64 / Raspberry Pi 5).
+
+## 0.1.0
+- Initial release of the **HomeHoard** Home Assistant add-on.
+- Home inventory & organization — a personal rewrite of homebox.
+- Ingress UI (no separate login when `disable_auth` is on), QR codes & barcodes,
+  and moving-box **bins**.
+- Registers Supervisor discovery so the companion HACS integration configures
+  itself automatically.
