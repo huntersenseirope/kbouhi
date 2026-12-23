@@ -6,7 +6,7 @@
 # (name:tag@sha256:...): Docker resolves by digest, Dependabot reads the tag.
 # Never put a trailing comment on a FROM line — Dockerfiles only allow
 # full-line comments, so it would become an extra FROM argument.
-FROM node:26-alpine@sha256:143494b1da2945f061539253adc65e4f1569ddf07da2d384c022c791a9d90a4a AS frontend
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend
 WORKDIR /build
 COPY frontend/package*.json ./
 # npm ci installs exactly what package-lock.json records (and fails if the lock
